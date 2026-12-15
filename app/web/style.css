@@ -52,7 +52,8 @@ main { padding: 20px clamp(16px, 4vw, 40px) 60px; max-width: 1400px; margin: 0 a
 @media (prefers-color-scheme: dark) { .stat.hero { color: #10261a; } .stat.hero .l { color: rgba(16,38,26,.8); } }
 
 .years { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-.year { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; font-size: 14px; }
+.year { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; font-size: 14px; cursor: pointer; }
+.year:hover { border-color: var(--accent); }
 .year b { font-size: 16px; }
 .year .new { color: var(--accent); font-size: 12px; margin-left: 4px; }
 
@@ -172,3 +173,7 @@ main { padding: 20px clamp(16px, 4vw, 40px) 60px; max-width: 1400px; margin: 0 a
 
 #chooser { z-index: 3500; }
 .ch-row .cn { font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 0 6px; }
+
+.tag-new { font-size: 11px; font-weight: normal; color: #fff; background: var(--accent); border-radius: 6px; padding: 0 6px; vertical-align: 2px; }
+.back { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0; margin-bottom: 8px; font-size: 14px; }
+.modal .cards { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }

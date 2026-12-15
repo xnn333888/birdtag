@@ -6,7 +6,7 @@
   const thumb = (id, i, s = 360) => `thumb/${id}/${i}?s=${s}`;
   const nameOf = b => b.zh || b.en || b.sci;
 
-  let D = null, lbId = null, modalSci = null;
+  let D = null, lbId = null, modalSci = null, modalYear = null, modalBackYear = null;
   const photoById = new Map();
 
   // ------------------------------------------------ load
@@ -20,8 +20,12 @@
     if (!$("#lightbox").hidden && lbId != null) {
       if (photoById.has(lbId)) openPhoto(lbId); else $("#lightbox").hidden = true;
     }
-    if (!$("#modal").hidden && modalSci) {
-      if (D.species.some(s => s.sci === modalSci)) openSpecies(modalSci); else $("#modal").hidden = true;
+    if (!$("#modal").hidden && modalYear) {
+      const sc = $("#modal .modal-box").scrollTop;
+      openYear(modalYear);
+      $("#modal .modal-box").scrollTop = sc;
+    } else if (!$("#modal").hidden && modalSci) {
+      if (D.species.some(s => s.sci === modalSci)) openSpecies(modalSci, modalBackYear); else $("#modal").hidden = true;
     }
     if (mapReady) drawMarkers();
   }
@@ -50,7 +54,63 @@
 
   function renderYears() {
     $("#years").innerHTML = D.years.length > 0 ? D.years.slice().reverse().map(y =>
-      `<div class="year">${esc(y.year)} 年 <b>${y.species}</b> 种${y.new ? `<span class="new">新增 ${y.new}</span>` : ""}</div>`).join("") : "";
+      `<button class="year" data-year="${esc(y.year)}" title="点击查看这一年拍到的鸟">${esc(y.year)} 年 <b>${y.species}</b> 种${y.new ? `<span class="new">新增 ${y.new}</span>` : ""}</button>`).join("") : "";
+  }
+  $("#years").addEventListener("click", e => {
+    const y = e.target.closest("[data-year]");
+    if (y) openYear(y.dataset.year);
+  });
+
+  // 某一年拍到的鸟：每种的当年照片数、当年第一次拍到的日期、封面
+  function yearSpecies(year) {
+    const m = new Map();
+    D.photos.forEach(p => {
+      if (!(p.t || "").startsWith(year)) return;
+      const seen = new Set();
+      p.b.forEach(b => {
+        if (b.u || seen.has(b.sci)) return;
+        seen.add(b.sci);
+        let x = m.get(b.sci);
+        if (!x) m.set(b.sci, x = { sci: b.sci, photos: 0, first: p.t, last: p.t, cover: [p.id, b.i], best: -1 });
+        x.photos++;
+        if (p.t < x.first) x.first = p.t;
+        if (p.t > x.last) x.last = p.t;
+        if (b.s > x.best) { x.best = b.s; x.cover = [p.id, b.i]; }
+      });
+    });
+    return m;
+  }
+
+  function yearCard(sp, x, isNew) {
+    return `<button class="card" data-sci="${esc(sp.sci)}">
+      <img loading="lazy" src="${thumb(x.cover[0], x.cover[1])}" alt="${esc(sp.zh)}">
+      <div class="meta">
+        <div class="zh">${esc(sp.zh || sp.en)}${isNew ? ` <span class="tag-new">新</span>` : ""}</div>
+        <div class="en" title="${esc(sp.en)} · ${esc(sp.sci)}">${esc(sp.en)} · <i>${esc(sp.sci)}</i></div>
+        <div class="cnt">${isNew ? "首次" : "当年首次"} ${esc(day(x.first))} · 当年 <b>${x.photos}</b> 张</div>
+      </div></button>`;
+  }
+
+  function openYear(year) {
+    modalYear = year; modalSci = null;
+    const m = yearSpecies(year);
+    const spBy = new Map(D.species.map(s => [s.sci, s]));
+    const rows = [...m.values()].filter(x => spBy.has(x.sci)).sort((a, b) => a.first.localeCompare(b.first));
+    const isNew = x => (spBy.get(x.sci).first || "").startsWith(year);
+    const fresh = rows.filter(isNew), old = rows.filter(x => !isNew(x));
+    const nPhotos = D.photos.filter(p => (p.t || "").startsWith(year) && p.b.some(b => !b.u)).length;
+    const grid = list => `<div class="cards">${list.map(x => yearCard(spBy.get(x.sci), x, isNew(x))).join("")}</div>`;
+    $("#modalBody").innerHTML = `
+      <h2>${esc(year)} 年拍到 ${rows.length} 种鸟</h2>
+      <div class="facts">
+        <div><b>${fresh.length}</b>新增（第一次拍到）</div>
+        <div><b>${old.length}</b>以前拍到过</div>
+        <div><b>${nPhotos}</b>张照片</div>
+      </div>
+      ${fresh.length ? `<h3 class="group-title">🆕 新增 ${fresh.length} 种 <small>按第一次拍到的时间排</small></h3>${grid(fresh)}` : ""}
+      ${old.length ? `<h3 class="group-title">以前拍到过的 ${old.length} 种</h3>${grid(old)}` : ""}`;
+    $("#modal").hidden = false;
+    $("#modal .modal-box").scrollTop = 0;
   }
 
   // ------------------------------------------------ guide grid
@@ -116,12 +176,15 @@
     return out.sort((a, b) => (b[0].t || "").localeCompare(a[0].t || ""));
   }
 
-  function openSpecies(sci) {
+  function openSpecies(sci, fromYear) {
     modalSci = sci;
+    modalBackYear = fromYear || null;
+    modalYear = null;
     const sp = D.species.find(s => s.sci === sci);
     if (!sp) return;
     const items = speciesPhotos(sci);
     $("#modalBody").innerHTML = `
+      ${modalBackYear ? `<button class="back" data-backyear="${esc(modalBackYear)}">← 返回 ${esc(modalBackYear)} 年</button>` : ""}
       <h2>${esc(sp.zh || sp.en)}</h2>
       <div class="sci">${esc(sp.en)} · <i>${esc(sp.sci)}</i>${sp.family ? ` · ${esc(sp.order)} ${esc(sp.family)}` : ""}</div>
       <div class="facts">
@@ -143,6 +206,10 @@
     if (e.target.id === "modal" || e.target.closest(".close")) { $("#modal").hidden = true; return; }
     const ph = e.target.closest(".ph");
     if (ph) return openPhoto(+ph.dataset.id);
+    const by = e.target.closest("[data-backyear]");
+    if (by) return openYear(by.dataset.backyear);
+    const yc = e.target.closest(".card[data-sci]");
+    if (yc) { const y = modalYear; return openSpecies(yc.dataset.sci, y); }
     const fa = e.target.closest("[data-fixall]");
     if (fa) {
       const items = speciesPhotos(fa.dataset.fixall).map(([p, b]) => [p.id, b.i]);
