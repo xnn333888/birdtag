@@ -28,8 +28,9 @@ BROWSER_OK = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
 class Site:
-    def __init__(self, cfg, names):
+    def __init__(self, cfg, names, wake=None):
         self.cfg = cfg
+        self.wake = wake
         self.names = names
         self.db_path = cfg.data_dir / "birdtag.db"
         self.thumb_dir = cfg.data_dir / "thumbs"
@@ -52,7 +53,9 @@ class Site:
         with self.db() as con:
             key = con.execute("SELECT COUNT(*), MAX(processed_at), SUM(meta) FROM photos").fetchone() \
                 + con.execute("SELECT COUNT(*), MAX(updated) FROM locations").fetchone() \
-                + con.execute("SELECT COUNT(*), MAX(updated) FROM corrections").fetchone()
+                + con.execute("SELECT COUNT(*), MAX(updated) FROM corrections").fetchone() \
+                + tuple(r[0] for r in con.execute("SELECT v FROM kv WHERE k='results_gen'")) \
+                + con.execute("SELECT COUNT(DISTINCT path) FROM features").fetchone()
             with self._lock:
                 if key == self._cache_key and self._cache:
                     return self._cache
@@ -64,6 +67,7 @@ class Site:
                 """SELECT place, AVG(lat), AVG(lon), COUNT(*) FROM locations
                    WHERE place IS NOT NULL AND place != '' GROUP BY place ORDER BY COUNT(*) DESC""")]
             totals = dict(con.execute("SELECT status, COUNT(*) FROM photos GROUP BY status").fetchall())
+            feat_n = con.execute("SELECT COUNT(DISTINCT path) FROM features").fetchone()[0]
             corrections: dict = {}
             for cp, ci, ca, cs in con.execute("SELECT path, idx, action, sci FROM corrections"):
                 corrections.setdefault(cp, {})[ci] = (ca, cs)
@@ -85,7 +89,8 @@ class Site:
                 birds.append({"i": i, "sci": sci, "zh": zh, "en": b.get("en", ""),
                               "s": round(b.get("score", 0), 3), "u": unsure,
                               "alt": [[n, sc, self.names.lookup(n)] for n, sc in b.get("alternatives", [])],
-                              "c": b.get("c", ""), "orig": b.get("orig")})
+                              "c": b.get("c", ""), "orig": b.get("orig"),
+                              **({"mem": b["mem"]} if b.get("mem") and not b.get("c") else {})})
                 if unsure:
                     unsure_n += 1
                     continue
@@ -142,6 +147,10 @@ class Site:
                 "no_bird": totals.get("none", 0),
                 "errors": totals.get("error", 0),
                 "min_score": min_score,
+                "learned": sum(1 for c in corrections.values() for a, _ in c.values() if a in ("set", "confirm")),
+                "learn_on": bool(getattr(self.cfg, "learn", False)),
+                "feat_photos": feat_n,
+                "relearned": sum(1 for p in photos for b in p["b"] if b.get("mem")),
             },
             "years": years,
             "places": places,
@@ -211,6 +220,8 @@ class Site:
             write_report(st, self.cfg, self.names)
         finally:
             st.db.close()
+        if self.wake is not None and action in ("set", "confirm", "reset"):
+            self.wake.set()  # 叫醒识别程序去学习
         return {"ok": True, "n": n}
 
     def photo_row(self, rid: int):
@@ -387,10 +398,10 @@ def make_handler(site: Site):
     return H
 
 
-def start(cfg, names, port: int, block: bool = False):
+def start(cfg, names, port: int, block: bool = False, wake=None):
     from birdtag import State
     State(cfg.data_dir / "birdtag.db").db.close()  # 确保数据库和表已建好
-    site = Site(cfg, names)
+    site = Site(cfg, names, wake)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), make_handler(site))
     httpd.daemon_threads = True
     log.info("鸟类图鉴网页已启动：http://<NAS 的 IP>:%d", port)

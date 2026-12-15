@@ -14,12 +14,14 @@ import csv
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +58,10 @@ class Config:
     threads: int = 2
     scan_interval: int = 60           # 分钟；0 表示只跑一次
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE))
+    learn: bool = True               # 从你改过/确认过的鸟里学习
+    learn_threshold: float = 0.80    # 和你的样本相似度超过这个值，就主要参考你的样本
+    region: str = ""                 # "china"：优先在郑四名录（中国有分布）的鸟里选
+    region_penalty: float = 0.1      # REGION=china 时，国外鸟种的概率乘以这个数
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -79,6 +85,10 @@ class Config:
             threads=int(env("THREADS", "2")),
             scan_interval=int(env("SCAN_INTERVAL", "60")),
             exclude=[e for e in re.split(r"[;,]", env("EXCLUDE", ";".join(DEFAULT_EXCLUDE))) if e],
+            learn=env("LEARN", "true").lower() not in ("0", "false", "no", "off"),
+            learn_threshold=float(env("LEARN_THRESHOLD", "0.80")),
+            region=env("REGION", "").lower(),
+            region_penalty=float(env("REGION_PENALTY", "0.1")),
         )
 
 
@@ -195,6 +205,7 @@ class Prediction:
     box: tuple[int, int, int, int] = (0, 0, 0, 0)
     det_conf: float = 0.0
     alternatives: list[tuple[str, float]] = field(default_factory=list)
+    mem: dict | None = None   # 参考了你的样本：{"sci", "n", "sim", "w"}
 
     @property
     def label(self) -> str:
@@ -205,6 +216,7 @@ class Prediction:
             "sci": self.sci, "en": self.en, "zh": self.zh, "score": round(self.score, 4),
             "box": list(self.box), "det_conf": round(self.det_conf, 3),
             "alternatives": [[n, round(s, 4)] for n, s in self.alternatives],
+            **({"mem": self.mem} if self.mem else {}),
         }
 
 
@@ -322,7 +334,129 @@ class YoloBirdDetector:
         return out[: self.cfg.max_birds]
 
 
-class BioclipBirdClassifier:
+class Memory:
+    """你改过或确认过的鸟：每只存一个特征向量和鸟种。识别时先和它们比相似度。"""
+
+    def __init__(self, threshold: float = 0.80, k: int = 5):
+        self.threshold, self.k = threshold, k
+        self.emb = None
+        self.sci: list[str] = []
+        self.sig = ""
+
+    def __len__(self):
+        return len(self.sci)
+
+    def load(self, state: "State", names: "BirdNames | None", model: str) -> "Memory":
+        import numpy as np
+        rows = state.db.execute("""SELECT c.path, c.idx, c.action, c.sci, f.emb, p.result
+            FROM corrections c
+            JOIN features f ON f.path = c.path AND f.idx = c.idx AND f.model = ?
+            JOIN photos p ON p.path = c.path
+            WHERE c.action IN ('set', 'confirm')""", (model,)).fetchall()
+        embs, scis, sig = [], [], []
+        for path, idx, action, sci, emb, result in rows:
+            if action == "confirm":
+                res = json.loads(result or "[]")
+                if idx >= len(res) or not isinstance(res[idx], dict):
+                    continue
+                sci = res[idx].get("sci", "")
+                if names:
+                    sci = names.canonical(sci, res[idx].get("en", ""))
+            elif names:
+                sci = names.canonical(sci)
+            if not sci or not emb:
+                continue
+            embs.append(np.frombuffer(emb, dtype=np.float16).astype(np.float32))
+            scis.append(sci)
+            sig.append(f"{path}|{idx}|{sci}")
+        self.emb = np.stack(embs) if embs else None
+        self.sci = scis
+        self.sig = hashlib.md5("\n".join(sorted(sig)).encode()).hexdigest()[:12] if sig else "empty"
+        return self
+
+    def query(self, f):
+        """返回 (各鸟种概率, 权重 w, 依据)。w 越大越相信你的样本；不像就是 0。"""
+        import numpy as np
+        if self.emb is None:
+            return {}, 0.0, None
+        sims = self.emb @ f
+        k = min(self.k, len(sims))
+        top = np.argpartition(-sims, k - 1)[:k]
+        best = float(sims[top].max())
+        w = 1.0 / (1.0 + math.exp(-(best - self.threshold) / 0.03))
+        if w < 0.02:
+            return {}, 0.0, None
+        ex = np.exp((sims[top] - best) / 0.02)
+        p: dict[str, float] = {}
+        for j, e in zip(top, ex):
+            p[self.sci[j]] = p.get(self.sci[j], 0.0) + float(e)
+        tot = sum(p.values())
+        p = {k2: v / tot for k2, v in p.items()}
+        top_sci = max(p, key=p.get)
+        n = sum(1 for j in top if self.sci[j] == top_sci and sims[j] >= self.threshold - 0.05)
+        sim = max(float(sims[j]) for j in top if self.sci[j] == top_sci)
+        return p, min(w, 0.95), {"sci": top_sci, "n": max(1, n), "sim": round(sim, 3), "w": round(min(w, 0.95), 2)}
+
+
+class ScoringMixin:
+    """把“模型自己的判断”“地区偏好”“你的样本”合成最终结果。
+
+    子类提供：self.names、self.labels([[学名, 英文名], ...])、self.cfg、encode(crops)、text_probs(feats)。
+    """
+
+    memory: "Memory | None" = None
+    last_feats = None
+    _mask = None
+
+    def region_mask(self):
+        import numpy as np
+        if self.cfg.region != "china":
+            return None
+        if self._mask is None:
+            china = self.names.china
+            self._mask = np.array([1.0 if self.names.canonical(sci, en) in china else self.cfg.region_penalty
+                                   for sci, en in self.labels], dtype="float32")
+        return self._mask
+
+    def predict(self, crops) -> list[Prediction]:
+        feats = self.encode(crops)
+        self.last_feats = feats
+        return self.predict_feats(feats)
+
+    def predict_feats(self, feats) -> list[Prediction]:
+        import numpy as np
+        probs = self.text_probs(feats)
+        mask = self.region_mask()
+        if mask is not None:
+            probs = probs * mask
+            probs = probs / probs.sum(axis=1, keepdims=True)
+        out = []
+        for f, pr in zip(feats, probs):
+            agg: dict[str, float] = {}
+            en_of: dict[str, str] = {}
+            for i in np.argsort(-pr)[:20]:
+                sci, common = self.labels[i]
+                c = self.names.canonical(sci, common) or sci
+                agg[c] = agg.get(c, 0.0) + float(pr[i])
+                en_of.setdefault(c, common)
+            mem = None
+            if self.memory is not None and len(self.memory):
+                pm, w, info = self.memory.query(f)
+                if w:
+                    agg = {k: (1 - w) * v for k, v in agg.items()}
+                    for k, v in pm.items():
+                        agg[k] = agg.get(k, 0.0) + w * v
+                    mem = info
+            ranked = sorted(agg.items(), key=lambda kv: -kv[1])[:3]
+            sci, score = ranked[0]
+            alts = [(self.names.zh(s2, en_of.get(s2, "")) or en_of.get(s2, "") or s2, p2) for s2, p2 in ranked[1:]]
+            out.append(Prediction(sci=sci, en=self.names.en(sci, en_of.get(sci, "")),
+                                  zh=self.names.zh(sci, en_of.get(sci, "")), score=min(1.0, score),
+                                  alternatives=alts, mem=mem if mem and mem["sci"] == sci else None))
+        return out
+
+
+class BioclipBirdClassifier(ScoringMixin):
     """BioCLIP 零样本分类，只在鸟纲(Aves)里选。
 
     第一次运行会下载 TreeOfLife 物种文本向量（较大），筛出鸟类后缓存到 DATA_DIR，
@@ -345,6 +479,7 @@ class BioclipBirdClassifier:
         model_str, tol_repo = self.MODELS[cfg.model]
         self.torch = torch
         self.names = names
+        self.cfg = cfg
 
         # 手动下载的模型放在 DATA_DIR/models/<模型名>/（含 open_clip_config.json 和权重文件）
         local_dir = cfg.data_dir / "models" / cfg.model
@@ -402,44 +537,37 @@ class BioclipBirdClassifier:
         tmp.replace(cache)
         log.info("已缓存 %d 种鸟到 %s。之后可以删掉 %s 和 DATA_DIR/hf 里的大文件省空间", len(idx), cache, local_dir)
 
-    def classify(self, crops) -> list[list[tuple[int, float]]]:
+    def encode(self, crops):
+        """裁剪图 -> 归一化的图像特征 (n, D) float32。"""
         torch = self.torch
         with torch.no_grad():
             x = torch.stack([self.preprocess(c) for c in crops])
-            f = self.model.encode_image(x)
-            f = torch.nn.functional.normalize(f, dim=-1)
-            logits = self.model.logit_scale.exp() * f @ self.txt
-            probs = logits.softmax(dim=-1)
-            top = probs.topk(3, dim=-1)
-        return [list(zip(i.tolist(), v.tolist())) for i, v in zip(top.indices, top.values)]
+            f = torch.nn.functional.normalize(self.model.encode_image(x), dim=-1)
+        return f.numpy().astype("float32")
 
-    def predict(self, crops) -> list[Prediction]:
-        out = []
-        for top in self.classify(crops):
-            preds = []
-            for i, s in top:
-                sci, common = self.labels[i]
-                preds.append((sci, common, s))
-            sci, common, score = preds[0]
-            alts = []
-            for s2, c2, p2 in preds[1:]:
-                alts.append((self.names.zh(s2, c2) or c2 or s2, p2))
-            out.append(Prediction(sci=sci, en=self.names.en(sci, common), zh=self.names.zh(sci, common),
-                                  score=score, alternatives=alts))
-        return out
+    def text_probs(self, feats):
+        """图像特征 -> 各鸟种的概率 (n, N)。"""
+        torch = self.torch
+        with torch.no_grad():
+            f = torch.from_numpy(feats)
+            logits = self.model.logit_scale.exp() * f @ self.txt
+            return logits.softmax(dim=-1).numpy()
 
 
 class Recognizer:
-    def __init__(self, detector, classifier):
-        self.detector, self.classifier = detector, classifier
+    def __init__(self, detector, classifier, model_name: str = ""):
+        self.detector, self.classifier, self.model_name = detector, classifier, model_name
+        self.last_feats = None
 
     def __call__(self, path: Path) -> list[Prediction]:
+        self.last_feats = None
         img = open_image(path)
         dets = self.detector.detect(img)
         if not dets:
             return []
         crops = [crop_box(img, box) for box, _ in dets]
         preds = self.classifier.predict(crops)
+        self.last_feats = getattr(self.classifier, "last_feats", None)
         for p, (box, conf) in zip(preds, dets):
             p.box, p.det_conf = box, conf
         return preds
@@ -463,6 +591,9 @@ class State:
         # 手动设置的地点（用户数据，重新识别也保留）
         self.db.execute("""CREATE TABLE IF NOT EXISTS locations(
             path TEXT PRIMARY KEY, lat REAL, lon REAL, place TEXT, updated REAL)""")
+        # 每只鸟的图像特征（学习用）
+        self.db.execute("""CREATE TABLE IF NOT EXISTS features(
+            path TEXT, idx INTEGER, model TEXT, emb BLOB, PRIMARY KEY(path, idx, model))""")
         for col, typ in (("lat", "REAL"), ("lon", "REAL"), ("taken", "TEXT"), ("meta", "INTEGER DEFAULT 0")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ}")
@@ -512,7 +643,15 @@ class State:
             self.db.execute("REPLACE INTO corrections VALUES(?,?,?,?,?)", (path, idx, action, sci, time.time()))
         self.db.commit()
 
+    def put_features(self, path, feats, model):
+        self.db.execute("DELETE FROM features WHERE path=? AND model=?", (path, model))
+        if feats is not None:
+            self.db.executemany("INSERT INTO features VALUES(?,?,?,?)",
+                                [(path, i, model, f.astype("float16").tobytes()) for i, f in enumerate(feats)])
+        self.db.commit()
+
     def delete(self, path):
+        self.db.execute("DELETE FROM features WHERE path=?", (path,))
         self.db.execute("DELETE FROM corrections WHERE path=?", (path,))
         self.db.execute("DELETE FROM photos WHERE path=?", (path,))
         self.db.execute("DELETE FROM locations WHERE path=?", (path,))
@@ -613,13 +752,13 @@ def _as_pred(d: dict) -> Prediction:
 
 
 def refresh_outputs(state: "State", cfg: Config, names: "BirdNames", path: str,
-                    old_corr: dict[int, tuple[str, str]]) -> None:
-    """修正鸟种后，重新整理这张照片的鸟种文件夹链接和关键词。"""
+                    old_corr: dict[int, tuple[str, str]], old_result: list | None = None) -> None:
+    """修正鸟种（或重新判断）后，重新整理这张照片的鸟种文件夹链接和关键词。"""
     row = state.get(path)
     if not row:
         return
     result = json.loads(row[3] or "[]")
-    old = [_as_pred(b) for b in effective_birds(result, old_corr, names)]
+    old = [_as_pred(b) for b in effective_birds(old_result if old_result is not None else result, old_corr, names)]
     new = [_as_pred(b) for b in effective_birds(result, state.corrections(path), names)]
     p = Path(path)
     remove_links(json.loads(row[4] or "[]"))
@@ -826,6 +965,10 @@ def scan(cfg: Config, state: State, recognize, limit: int = 0, names: "BirdNames
             log.info("🐦 %s → %s", path, "、".join(f"{p.label}({p.score:.0%})" for p in preds))
         state.put(key, st.st_mtime, st.st_size, "bird" if preds else "none",
                   [p.to_dict() for p in preds], links, read_photo_meta(path) if preds else None)
+        model = getattr(recognize, "model_name", "")
+        if model:
+            feats = getattr(recognize, "last_feats", None)
+            state.put_features(key, feats if preds else None, model)
         if stats["new"] % 50 == 0:
             rate = stats["new"] / max(1e-6, time.time() - t0)
             log.info("进度：已处理 %d 张新照片（%.1f 张/秒），其中有鸟 %d 张", stats["new"], rate, stats["birds"])
@@ -841,13 +984,143 @@ def scan(cfg: Config, state: State, recognize, limit: int = 0, names: "BirdNames
     return stats
 
 
+# ---------------------------------------------------------------- learning
+
+def _pred_changed(cfg: Config, names: "BirdNames", old: dict, new: dict) -> tuple[bool, bool]:
+    """(结果有变化, 鸟种文件夹/关键词需要更新)"""
+    old_sci = names.canonical(old.get("sci", ""), old.get("en", "")) if names else old.get("sci", "")
+    label = new["sci"] != old_sci or (new["score"] >= cfg.min_score) != (old.get("score", 0) >= cfg.min_score)
+    changed = label or abs(new["score"] - old.get("score", 0)) > 0.01 or new.get("mem") != old.get("mem") \
+        or new.get("alternatives") != old.get("alternatives")
+    return changed, label
+
+
+def rescore(state: State, cfg: Config, names: "BirdNames", clf, model: str, targets: set | None = None) -> int:
+    """用存好的特征重新判断（不用重新跑检测），手动改过的鸟不动。返回鸟种有变化的照片数。"""
+    import numpy as np
+    corr_all = state.all_corrections()
+    items = []
+    for path, idx, emb in state.db.execute(
+            """SELECT f.path, f.idx, f.emb FROM features f JOIN photos p ON p.path = f.path
+               WHERE f.model = ? AND p.status = 'bird'""", (model,)).fetchall():
+        if targets is not None and path not in targets:
+            continue
+        if idx in corr_all.get(path, {}):
+            continue
+        items.append((path, idx, emb))
+    new: dict[tuple[str, int], Prediction] = {}
+    for k in range(0, len(items), 256):
+        chunk = items[k:k + 256]
+        feats = np.stack([np.frombuffer(e, dtype=np.float16).astype(np.float32) for _, _, e in chunk])
+        for (path, idx, _), p in zip(chunk, clf.predict_feats(feats)):
+            new[(path, idx)] = p
+    by_path: dict[str, list[int]] = {}
+    for path, idx in new:
+        by_path.setdefault(path, []).append(idx)
+    relabeled = 0
+    for path, idxs in by_path.items():
+        row = state.get(path)
+        if not row:
+            continue
+        result = json.loads(row[3] or "[]")
+        old_result = [dict(b) if isinstance(b, dict) else b for b in result]
+        dirty = need_links = False
+        for idx in idxs:
+            if idx >= len(result) or not isinstance(result[idx], dict):
+                continue
+            b = result[idx]
+            nd = new[(path, idx)].to_dict()
+            nd["box"], nd["det_conf"] = b.get("box", nd["box"]), b.get("det_conf", nd["det_conf"])
+            changed, label = _pred_changed(cfg, names, b, nd)
+            if changed:
+                if label:
+                    log.info("🧠 重新判断 %s：%s(%.0f%%) → %s(%.0f%%)", path,
+                             b.get("zh") or b.get("sci"), b.get("score", 0) * 100, nd["zh"] or nd["sci"],
+                             nd["score"] * 100)
+                result[idx] = nd
+                dirty = True
+                need_links = need_links or label
+        if not dirty:
+            continue
+        state.db.execute("UPDATE photos SET result=? WHERE path=?", (json.dumps(result, ensure_ascii=False), path))
+        state.db.commit()
+        if need_links:
+            relabeled += 1
+            try:
+                refresh_outputs(state, cfg, names, path, corr_all.get(path, {}), old_result=old_result)
+            except Exception as e:
+                log.warning("更新鸟种文件夹/关键词失败 %s：%s", path, e)
+    state.kv_set("results_gen", str(time.time()))
+    return relabeled
+
+
+def learn_cycle(state: State, cfg: Config, names: "BirdNames", recog, stop: threading.Event | None = None,
+                backfill: bool = True) -> dict:
+    """学习：给你改过的鸟算特征 -> 更新样本库 ->（可选）给其他旧照片补特征 -> 重新判断。"""
+    clf = getattr(recog, "classifier", None)
+    model = getattr(recog, "model_name", "")
+    if not cfg.learn or clf is None or not hasattr(clf, "predict_feats") or not model:
+        return {}
+
+    def missing(only_examples: bool):
+        q = """SELECT p.path, p.result FROM photos p WHERE p.status = 'bird'
+               AND NOT EXISTS (SELECT 1 FROM features f WHERE f.path = p.path AND f.model = ?)"""
+        if only_examples:
+            q += " AND EXISTS (SELECT 1 FROM corrections c WHERE c.path = p.path AND c.action IN ('set','confirm'))"
+        return state.db.execute(q, (model,)).fetchall()
+
+    def fill(rows, label):
+        done, t0 = [], time.time()
+        if rows and label:
+            log.info("🧠 %s：%d 张照片要补算特征（每只鸟约 1–2 秒）", label, len(rows))
+        for path, result in rows:
+            if stop is not None and stop.is_set():
+                log.info("🧠 收到新的修正，先暂停补算，稍后继续")
+                break
+            try:
+                img = open_image(Path(path))
+                res = [b for b in json.loads(result or "[]") if isinstance(b, dict)]
+                crops = [crop_box(img, tuple(b.get("box") or (0, 0, img.width, img.height))) for b in res]
+                feats = clf.encode(crops) if crops else None
+            except Exception as e:
+                log.warning("补算特征失败 %s：%s", path, e)
+                continue
+            if feats is None:
+                continue
+            state.put_features(path, feats, model)
+            done.append(path)
+            if label and len(done) % 100 == 0:
+                log.info("🧠 已补算 %d/%d 张（%.1f 张/秒）", len(done), len(rows), len(done) / (time.time() - t0))
+        return done
+
+    fill(missing(True), "")
+    memory = Memory(cfg.learn_threshold).load(state, names, model)
+    clf.memory = memory
+    sig = f"{memory.sig}|{cfg.region}|{cfg.region_penalty}|{cfg.learn_threshold}|{names.digest}"
+    out = {"examples": len(memory), "relabeled": 0, "backfilled": 0}
+    if state.kv_get("learn_sig") != sig:
+        if len(memory):
+            log.info("🧠 学习了你改过/确认过的 %d 只鸟，重新判断其他照片…", len(memory))
+        out["relabeled"] += rescore(state, cfg, names, clf, model)
+        state.kv_set("learn_sig", sig)
+    if backfill:
+        done = fill(missing(False), "给以前识别的照片补算特征，补完后它们也能参考你的修正")
+        out["backfilled"] = len(done)
+        if done:
+            out["relabeled"] += rescore(state, cfg, names, clf, model, set(done))
+    if out["relabeled"]:
+        log.info("🧠 重新判断后，%d 张照片的鸟种有变化", out["relabeled"])
+        write_report(state, cfg, names)
+    return out
+
+
 # ---------------------------------------------------------------- main
 
 def build_recognizer(cfg: Config):
     import torch
     torch.set_num_threads(max(1, cfg.threads))
     names = BirdNames(cfg.names_file)
-    return Recognizer(YoloBirdDetector(cfg), BioclipBirdClassifier(cfg, names))
+    return Recognizer(YoloBirdDetector(cfg), BioclipBirdClassifier(cfg, names), cfg.model)
 
 
 def main(argv=None):
@@ -867,9 +1140,10 @@ def main(argv=None):
 
     names = BirdNames(cfg.names_file)
     port = int(env("WEB_PORT", "8090"))
+    wake = threading.Event()  # 网页上改了鸟种 -> 叫醒主循环去学习
     if port and not a.test:
         import web
-        web.start(cfg, names, port, block=a.web_only)
+        web.start(cfg, names, port, block=a.web_only, wake=wake)
         if a.web_only:
             return
 
@@ -898,13 +1172,24 @@ def main(argv=None):
         state.db.commit()
 
     while True:
+        wake.clear()
+        learn_cycle(state, cfg, names, recognize, wake, backfill=False)
         log.info("开始扫描：%s", ", ".join(map(str, cfg.photo_dirs)))
         s = scan(cfg, state, recognize, a.limit, names)
         log.info("扫描完成：照片 %d 张，新处理 %d 张，有鸟 %d 张，失败 %d 张，清理已删除 %d 张。结果见 %s",
                  s["seen"], s["new"], s["birds"], s["errors"], s["removed"], cfg.output_dir / REPORT_NAME)
-        if a.once or a.limit or cfg.scan_interval <= 0:
+        if a.once or a.limit:
             break
-        time.sleep(cfg.scan_interval * 60)
+        learn_cycle(state, cfg, names, recognize, wake, backfill=True)
+        if cfg.scan_interval <= 0:
+            break
+        if wake.wait(cfg.scan_interval * 60):
+            # 网页上有修正：等你停手 20 秒再学习，连续改很多张时只学一次
+            while True:
+                wake.clear()
+                if not wake.wait(20):
+                    break
+            log.info("🧠 收到网页上的修正，开始学习")
 
 
 if __name__ == "__main__":

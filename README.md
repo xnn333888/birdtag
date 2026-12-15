@@ -16,6 +16,7 @@
   - 图鉴：每种鸟一张卡片和一面照片墙，可以搜索、排序，按目科分组；
   - 地图：按拍摄地点显示照片，可以只看某一种鸟，支持高德（自动纠偏）和 OpenStreetMap；
   - **改鸟种**：AI 认错了可以直接改，支持整种批量改、“不是鸟”、“认得对”；
+  - **会学习**：你改过或点了“认得对”的鸟会被记住，以后遇到很像的鸟优先按你的判断，以前识别过的照片也会自动重新判断；
   - **改地点**：相机拍的照片没有 GPS，可以按“文件夹 + 日期”整组设置地点，地点会记住，下次直接选；也可以选择把 GPS 写回照片。
 - **可选写入照片元数据**：把鸟名写进照片关键词（XMP/IPTC），支持关键词搜索的相册软件就能按鸟名搜。
 - **原照片默认不改**：只有开启 `WRITE_METADATA=embed`，或者改地点时勾选“写进照片”，才会写入照片文件。
@@ -89,6 +90,10 @@ docker exec birdtag python /app/app/birdtag.py --test "/volume/Photos/某张鸟�
 | `WRITE_METADATA` | `none` | `embed`：鸟名写进照片关键词；`sidecar`：写到旁边的 `.xmp` 文件 |
 | `EXCLUDE` | `@eaDir;#recycle;…` | 跳过的文件夹名 |
 | `THREADS` | `2` | 识别用的 CPU 线程数 |
+| `LEARN` | `true` | 从你改过/确认过的鸟里学习；`false` 关闭 |
+| `LEARN_THRESHOLD` | `0.80` | 和你的样本相似度超过多少才主要参考它；学得太“激进”就调高（如 `0.85`），学不到就调低（如 `0.75`） |
+| `REGION` | 空 | `china`：优先在郑四名录里有的鸟种里选（只在国内拍鸟时推荐） |
+| `REGION_PENALTY` | `0.1` | `REGION=china` 时国外鸟种的概率乘以这个数；`0` 表示完全不考虑国外鸟种 |
 | `SCAN_INTERVAL` | `60` | 扫描间隔（分钟）；`0` 表示跑一次就退出 |
 | `WEB_PORT` | `8090` | 网页端口；`0` 表示不开网页 |
 | `WEB_PASSWORD` | 空 | 网页密码 |
@@ -107,7 +112,8 @@ docker compose run --rm birdtag --rescan --once                   # 全部重新
 1. **YOLO11n** 检测照片里的鸟（COCO 的 bird 类），给每只鸟裁一张图。没有鸟的照片到这一步就结束，很快。
 2. **BioCLIP-2** 对裁出来的图做零样本分类，只在鸟纲（约 1 万种）里选。物种文本向量来自 [TreeOfLife-200M](https://huggingface.co/datasets/imageomics/TreeOfLife-200M)，第一次运行时筛出鸟类并缓存下来。
 3. **鸟名**：学名统一到 AviList 2026；中文名、目、科在国内鸟种用郑四。合并脚本在 [`tools/merge_zheng4.py`](tools/merge_zheng4.py)。鸟名表更新后，程序启动时会自动把鸟种文件夹和关键词改成新名字。
-4. 状态保存在 SQLite（`cache/birdtag.db`）里；网页是同一个进程里的轻量 HTTP 服务，只用 Python 标准库。
+4. **学习**：每只鸟的图像特征（BioCLIP 的 768 维向量）存进数据库。你改过或确认过的鸟就是“样本”；识别时先和样本比相似度，很像就按相似度把样本的鸟种和模型自己的判断混合起来。改完鸟种约 20 秒后自动学习，并用存好的特征重新判断其他照片（不用重新跑检测，很快）；手动改过的照片不会被改动。撤销修正，样本也会被忘掉。旧版本识别的照片会在后台补算特征（每只鸟约 1–2 秒），补完后同样参与学习。这不是重新训练模型，所以不需要显卡。
+5. 状态保存在 SQLite（`cache/birdtag.db`）里；网页是同一个进程里的轻量 HTTP 服务，只用 Python 标准库。
 
 ### 速度参考（Intel N100，2 线程）
 
@@ -120,6 +126,7 @@ docker compose run --rm birdtag --rescan --once                   # 全部重新
 - RAW 格式不支持（相机同时存的 JPG 能识别）。
 - 识别是 AI 推测，相似种（比如柳莺、鹬）可能认错，可以参考“其他可能”，再手动改。
 - 郑四拆分过的种（比如喜鹊 *Pica serica* 和欧亚喜鹊 *Pica pica*），模型可能更偏向训练数据多的那一个，可以用“整种改成别的鸟”批量改正。
+- 学习是“找最像的样本”，只对和你改过的照片很像的鸟有效（同一个地点、同一种拍法最明显）；改的样本越多越准。`LEARN_THRESHOLD` 是按经验定的，可能需要按你的照片微调。
 - 地图底图要在线加载（高德 / OSM），地图库本身已经打包在项目里。
 
 ## 参与贡献
@@ -144,7 +151,7 @@ python tests/test_pipeline.py
 
 - Detection with YOLO11n, then zero-shot species classification with BioCLIP-2, restricted to birds.
 - It sorts photos into per-species folders using hard links, so they take no extra space. Bird names can optionally be written into XMP/IPTC keywords.
-- The web UI on port 8090 shows species stats, a photo wall for each species, and a map of where photos were taken. You can correct species, add or edit locations in bulk, and optionally write GPS back into the photo files.
+- The web UI on port 8090 shows species stats, a photo wall for each species, and a map of where photos were taken. You can correct species, add or edit locations in bulk, and optionally write GPS back into the photo files. Corrections are remembered: birds that look like ones you corrected or confirmed are re-scored with a nearest-neighbour memory over BioCLIP image features (`LEARN`, `LEARN_THRESHOLD`), and `REGION=china` prefers species on the Chinese checklist.
 - Chinese names follow Zheng Guangmei's *Checklist of Birds of China* (4th ed.) for species found in China, and AviList 2026 for the rest.
 
 Quick start: edit the paths in `docker-compose.yml`, then run `docker compose up -d` and open `http://<host>:8090`. Remove `HF_ENDPOINT` if you are outside mainland China. License: AGPL-3.0.

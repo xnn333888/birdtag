@@ -177,3 +177,4 @@ main { padding: 20px clamp(16px, 4vw, 40px) 60px; max-width: 1400px; margin: 0 a
 .tag-new { font-size: 11px; font-weight: normal; color: #fff; background: var(--accent); border-radius: 6px; padding: 0 6px; vertical-align: 2px; }
 .back { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0; margin-bottom: 8px; font-size: 14px; }
 .modal .cards { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.alt.mem { color: #6fcf97; }

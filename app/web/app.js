@@ -36,6 +36,13 @@
     $("#sub").textContent = s.scanned
       ? `已扫描 ${s.scanned.toLocaleString()} 张照片，其中 ${s.bird_photos.toLocaleString()} 张有鸟`
       : "还在准备中：首次运行要下载模型，识别开始后这里会自动出现结果";
+    if (s.scanned && s.learn_on) {
+      const fill = s.feat_photos < s.bird_photos
+        ? `，正在给旧照片补算特征 ${s.feat_photos.toLocaleString()}/${s.bird_photos.toLocaleString()}` : "";
+      $("#sub").textContent += s.learned
+        ? ` · 🧠 已学习你改过/确认过的 ${s.learned} 只鸟，${s.relearned} 只鸟的识别参考了它们${fill}`
+        : ` · 🧠 改鸟种或点“✓ 认得对”，它就会学着认${fill}`;
+    }
     const cards = [
       ["hero", s.species ?? 0, "鸟种"],
       ["", s.families ?? 0, "科"],
@@ -245,9 +252,10 @@
       const fix = b.c === "set" ? ` <span class="fix">✏️ 已手动修改（AI 认为是 ${esc(b.orig[0])} ${Math.round(b.orig[1] * 100)}%）</span>`
         : b.c === "confirm" ? ` <span class="fix">✓ 已确认</span>` : "";
       const score = b.c ? "" : ` · ${Math.round(b.s * 100)}%`;
-      const acts = (b.u ? `<a class="act" data-confirm="${id}:${b.i}">✓ 认得对</a>` : "")
+      const mem = b.mem ? `<div class="alt mem">🧠 参考了你确认过的 ${b.mem.n} 只${esc(nameOf(b))}（最像的一只相似度 ${Math.round(b.mem.sim * 100)}%）</div>` : "";
+      const acts = (!b.c ? `<a class="act" data-confirm="${id}:${b.i}">✓ 认得对</a>` : "")
         + `<a class="act" data-fix="${id}:${b.i}">✏️ 改鸟种</a>`;
-      return `<div class="b">${b.u ? "❓ " : ""}${esc(nameOf(b))} <span class="alt">${esc(b.en)} · ${esc(b.sci)}${score}</span>${fix}${acts}</div>${alt}`;
+      return `<div class="b">${b.u ? "❓ " : ""}${esc(nameOf(b))} <span class="alt">${esc(b.en)} · ${esc(b.sci)}${score}</span>${fix}${acts}</div>${mem}${alt}`;
     }).join("");
     const where = p.place ? `📍 ${esc(p.place)} · ` : (p.lat != null ? "📍 " : "");
     const loc = (p.lat != null ? ` · <a data-loc="${id}">在地图上定位</a>` : "")

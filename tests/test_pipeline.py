@@ -243,6 +243,118 @@ def test_web_api():
             httpd.shutdown()
 
 
+# ---------------------------------------------------------------- learning
+
+class FakeDetector:
+    def detect(self, img):
+        return [((0, 0, img.width, img.height), 0.9)]
+
+
+class FakeFeatureClassifier(bt.ScoringMixin):
+    """特征 = 裁剪图的平均颜色；模型自己总是认为是白头鹎（模拟“认错”）。"""
+
+    def __init__(self, cfg):
+        import numpy as np
+        self.np, self.cfg, self.names = np, cfg, NAMES
+        self.labels = [["Pycnonotus sinensis", "Light-vented Bulbul"],
+                       ["Alcedo atthis", "Common Kingfisher"],
+                       ["Pycnonotus barbatus", "Common Bulbul"]]       # 非洲鸟，中国没有
+
+    def encode(self, crops):
+        np = self.np
+        f = np.array([np.asarray(c.convert("RGB"), dtype="float32").reshape(-1, 3).mean(0) for c in crops])
+        return (f / np.linalg.norm(f, axis=1, keepdims=True)).astype("float32")
+
+    def text_probs(self, feats):
+        return self.np.tile(self.np.array([0.55, 0.05, 0.40], dtype="float32"), (len(feats), 1))
+
+
+def test_learning():
+    import threading
+    import web
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        photos = root / "vol" / "Photos"
+        photos.mkdir(parents=True)
+        colors = {"red1.png": (200, 30, 30), "red2.png": (190, 40, 35), "red3.png": (210, 25, 40),
+                  "blue1.png": (30, 40, 200)}
+        for n, c in colors.items():
+            Image.new("RGB", (64, 64), c).save(photos / n)
+        cfg = make_cfg(root, photos)
+        st = bt.State(cfg.data_dir / "birdtag.db")
+        clf = FakeFeatureClassifier(cfg)
+        rec = bt.Recognizer(FakeDetector(), clf, "fake")
+        bt.learn_cycle(st, cfg, NAMES, rec, backfill=False)
+        bt.scan(cfg, st, rec, names=NAMES)
+        assert folders(cfg) == ["白头鹎"], folders(cfg)
+        assert st.db.execute("SELECT COUNT(DISTINCT path) FROM features").fetchone()[0] == 4
+
+        # 网页上把 red1 改成普通翠鸟 -> 叫醒主循环
+        wake = threading.Event()
+        site = web.Site(cfg, NAMES, wake)
+        rid = st.db.execute("SELECT rowid FROM photos WHERE path LIKE '%red1.png'").fetchone()[0]
+        site.correct([[rid, 0]], "set", "Alcedo atthis")
+        assert wake.is_set()
+
+        def clear(ev):  # 主循环每轮开始时会清掉“叫醒”标记
+            ev.clear()
+            return ev
+
+        out = bt.learn_cycle(st, cfg, NAMES, rec, clear(wake), backfill=True)
+        assert out["examples"] == 1 and out["relabeled"] == 2, out
+        def label(name):
+            r = json.loads(st.db.execute("SELECT result FROM photos WHERE path LIKE ?", (f"%{name}",)).fetchone()[0])
+            return r[0]["zh"], r[0].get("mem")
+        assert label("red2.png")[0] == "普通翠鸟" and label("red2.png")[1]["n"] == 1, label("red2.png")
+        assert label("red3.png")[0] == "普通翠鸟"
+        assert label("blue1.png") == ("白头鹎", None), label("blue1.png")   # 不像的不受影响
+        assert sorted(p.name for p in (cfg.output_dir / "普通翠鸟").iterdir()) == ["red1.png", "red2.png", "red3.png"]
+        assert [p.name for p in (cfg.output_dir / "白头鹎").iterdir()] == ["blue1.png"]
+        data = json.loads(site.data_json())
+        assert data["stats"]["learned"] == 1 and data["stats"]["relearned"] == 2, data["stats"]
+
+        # 没有新修正时再跑一次：不重复判断
+        assert bt.learn_cycle(st, cfg, NAMES, rec, clear(wake))["relabeled"] == 0
+
+        # 撤销修正 -> 忘掉这个样本，相似照片恢复原判断
+        site.correct([[rid, 0]], "reset", "")
+        out = bt.learn_cycle(st, cfg, NAMES, rec, clear(wake))
+        assert out["examples"] == 0 and label("red2.png") == ("白头鹎", None), (out, label("red2.png"))
+        assert folders(cfg) == ["白头鹎"]
+
+        # 新照片：识别时直接参考样本
+        site.correct([[rid, 0]], "set", "Alcedo atthis")
+        bt.learn_cycle(st, cfg, NAMES, rec, clear(wake))
+        Image.new("RGB", (64, 64), (205, 35, 30)).save(photos / "red4.png")
+        bt.scan(cfg, st, rec, names=NAMES)
+        assert label("red4.png")[0] == "普通翠鸟"
+
+        # 旧照片没有特征（旧版本识别的）：后台补算后也能参考样本
+        st.db.execute("DELETE FROM features WHERE path LIKE '%red3.png'")
+        st.db.execute("UPDATE photos SET result=? WHERE path LIKE '%red3.png'",
+                      (json.dumps([{"sci": "Pycnonotus sinensis", "en": "", "zh": "白头鹎", "score": 0.55,
+                                    "box": [0, 0, 64, 64], "det_conf": 0.9, "alternatives": []}]),))
+        st.db.commit()
+        out = bt.learn_cycle(st, cfg, NAMES, rec, clear(wake), backfill=True)
+        assert out["backfilled"] == 1 and label("red3.png")[0] == "普通翠鸟", (out, label("red3.png"))
+        st.db.close()
+
+
+def test_region_prior():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        cfg = make_cfg(root, root)
+        clf = FakeFeatureClassifier(cfg)
+        img = Image.new("RGB", (32, 32), (1, 2, 3))
+        cfg.region = ""
+        clf.text_probs = lambda f: __import__("numpy").array([[0.30, 0.05, 0.65]], dtype="float32")
+        assert clf.predict([img])[0].sci == "Pycnonotus barbatus"
+        cfg.region = "china"
+        clf._mask = None
+        p = clf.predict([img])[0]
+        assert p.sci == "Pycnonotus sinensis" and p.score > 0.7, p
+
+
 if __name__ == "__main__":
     import logging
     import urllib.parse  # noqa: F401

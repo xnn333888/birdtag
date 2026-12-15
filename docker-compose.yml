@@ -25,6 +25,8 @@ services:
       MIN_SCORE: "0.30"                      # 低于这个置信度放进 _待确认
       DET_IMGSZ: "960"                       # 调大能找到更小的鸟，但更慢
       THREADS: "2"
+      LEARN: "true"                          # 从你改过/确认过的鸟里学习
+      REGION: ""                             # 只在国内拍鸟可以填 china，优先在郑四名录里选
       SCAN_INTERVAL: "60"                    # 每 60 分钟扫一次新照片
       WEB_PORT: "8090"
       WEB_PASSWORD: ""                       # 放到外网访问一定要设密码（用户名随意）
