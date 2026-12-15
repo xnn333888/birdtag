@@ -394,6 +394,23 @@ def test_geocoder():
     r = web.Geocoder("", fetch=fake_osm).search("Poyang Lake")
     assert r["source"] == "osm" and r["results"][0]["lat"] == 29.08
 
+    def fake_tdt(url):
+        assert "api.tianditu.gov.cn" in url and "tk=TK" in url
+        return {"resultType": 1, "status": {"infocode": 1000, "cndesc": "服务正常"},
+                "pois": [{"name": "北土城", "address": "北京市朝阳区", "lonlat": "116.394,39.976"},
+                         {"name": "坏数据", "lonlat": ""}]}
+    r = web.Geocoder("", fetch=fake_tdt, tianditu_key="TK").search("北土城")
+    assert r["source"] == "tianditu" and r["results"] == [
+        {"name": "北土城", "addr": "北京市朝阳区", "lat": 39.976, "lon": 116.394}], r
+
+    def unreachable(url):
+        raise OSError(101, "Network is unreachable")
+    try:
+        web.Geocoder("", fetch=unreachable).search("北土城")
+        raise AssertionError("应该报错")
+    except RuntimeError as e:
+        assert "AMAP_KEY" in str(e)
+
 
 if __name__ == "__main__":
     import logging

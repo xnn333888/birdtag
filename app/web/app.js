@@ -555,15 +555,36 @@
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || r.status);
       found = j.results;
-      note = j.source === "amap" ? "结果来自高德地图" : "结果来自 OpenStreetMap；国内地名搜不到的话，可以在设置里填高德 Key（AMAP_KEY）";
+      note = { amap: "结果来自高德地图", tianditu: "结果来自天地图" }[j.source]
+        || "结果来自 OpenStreetMap；国内地名搜不到的话，可以在设置里填高德 Key（AMAP_KEY）或天地图 Key（TIANDITU_KEY）";
     } catch (err) {
-      note = "在线搜索失败（" + err.message + "），可以直接在地图上点";
+      // NAS 连不上时，改由浏览器直接查（浏览器所在的网络可能能连上）
+      try {
+        found = await browserGeocode(q);
+        note = "NAS 连不上搜索服务，这是浏览器直接从 OpenStreetMap 查到的结果。想更稳定，可以在设置里填高德 Key（AMAP_KEY）或天地图 Key（TIANDITU_KEY）";
+      } catch (e2) {
+        note = "在线搜索失败：" + err.message + "。可以直接在地图上点，或粘贴坐标";
+      }
     }
     geoRes = mine.concat(found);
     box.innerHTML = (geoRes.length ? geoRes.map((x, i) =>
       `<button class="row" type="button" data-geo="${i}"><b>${esc(x.name)}</b><span>${esc(x.addr)}</span></button>`).join("")
       : `<div class="note">没找到“${esc(q)}”，换个叫法试试（比如加上城市名）</div>`) + `<div class="note">${esc(note)}</div>`;
   });
+  async function browserGeocode(q) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 8000);
+    try {
+      const r = await fetch("https://photon.komoot.io/api/?limit=8&q=" + encodeURIComponent(q), { signal: ctl.signal });
+      const j = await r.json();
+      return (j.features || []).map(f => {
+        const p = f.properties || {};
+        const addr = [p.street, p.district, p.city, p.state, p.country].filter(Boolean).join(", ");
+        return { name: p.name || addr || q, addr, lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] };
+      });
+    } finally { clearTimeout(t); }
+  }
+
   $("#pkResults").addEventListener("click", e => {
     const b = e.target.closest("[data-geo]");
     if (!b) return;

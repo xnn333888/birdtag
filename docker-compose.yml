@@ -30,6 +30,7 @@ services:
       SCAN_INTERVAL: "60"                    # 每 60 分钟扫一次新照片
       WEB_PORT: "8090"
       AMAP_KEY: ""                           # 可选：高德 Web 服务 Key，搜国内地名更准
+      TIANDITU_KEY: ""                       # 可选：天地图 Key（服务端），不用高德时可以用它
       WEB_PASSWORD: ""                       # 放到外网访问一定要设密码（用户名随意）
       TZ: Asia/Shanghai
     volumes:

@@ -13,6 +13,7 @@ import logging
 import math
 import mimetypes
 import os
+import re
 import sqlite3
 import subprocess
 from birdtag import State, effective_birds, refresh_outputs, write_report
@@ -38,7 +39,8 @@ class Site:
         self.thumb_dir = cfg.data_dir / "thumbs"
         self.thumb_dir.mkdir(parents=True, exist_ok=True)
         self.password = os.environ.get("WEB_PASSWORD", "")
-        self.geocoder = Geocoder(os.environ.get("AMAP_KEY", "").strip())
+        self.geocoder = Geocoder(os.environ.get("AMAP_KEY", "").strip(),
+                                 tianditu_key=os.environ.get("TIANDITU_KEY", "").strip())
         self._cache_key = None
         self._cache = b""
         self._lock = threading.Lock()
@@ -332,10 +334,13 @@ def _http_json(url: str, timeout: float = 8):
 
 
 class Geocoder:
-    """地名 -> 坐标（WGS84）。设置了 AMAP_KEY 用高德（国内地名最准），否则用 OpenStreetMap 的 Nominatim。"""
+    """地名 -> 坐标（WGS84）。
+    优先级：高德（AMAP_KEY，国内最准）> 天地图（TIANDITU_KEY，国家地理信息平台，坐标无偏移）
+    > OpenStreetMap（不用 Key，但国内经常连不上）。"""
 
-    def __init__(self, amap_key: str = "", fetch=_http_json):
+    def __init__(self, amap_key: str = "", fetch=_http_json, tianditu_key: str = ""):
         self.amap_key = amap_key
+        self.tianditu_key = tianditu_key
         self.fetch = fetch
         self._cache: dict[str, list] = {}
         self._last = 0.0
@@ -345,11 +350,20 @@ class Geocoder:
         q = (q or "").strip()[:80]
         if not q:
             return {"source": "", "results": []}
-        source = "amap" if self.amap_key else "osm"
+        source = "amap" if self.amap_key else "tianditu" if self.tianditu_key else "osm"
         key = f"{source}|{q}"
         if key in self._cache:
             return {"source": source, "results": self._cache[key]}
-        res = self._amap(q) if self.amap_key else self._osm(q)
+        if source == "amap":
+            res = self._amap(q)
+        elif source == "tianditu":
+            res = self._tianditu(q)
+        else:
+            try:
+                res = self._osm(q)
+            except OSError as e:
+                raise RuntimeError("NAS 连不上 OpenStreetMap（国内经常连不上）。建议在设置里填一个免费的高德 Key（AMAP_KEY）"
+                                   "或天地图 Key（TIANDITU_KEY）。原始错误：" + str(e)) from e
         if len(self._cache) > 500:
             self._cache.clear()
         self._cache[key] = res
@@ -372,6 +386,30 @@ class Geocoder:
                 addr += " " + p["address"]
             out.append({"name": p.get("name", ""), "addr": addr.strip(), "lat": round(lat, 6), "lon": round(lon, 6)})
         return out
+
+    def _tianditu(self, q: str) -> list:
+        post = json.dumps({"keyWord": q, "level": 12, "mapBound": "-180,-90,180,90", "queryType": 1,
+                           "start": 0, "count": 10}, ensure_ascii=False)
+        d = self.fetch("https://api.tianditu.gov.cn/v2/search?" + urlencode(
+            {"postStr": post, "type": "query", "tk": self.tianditu_key}))
+        st = d.get("status") or {}
+        if isinstance(st, dict) and str(st.get("infocode", "1000")) != "1000":
+            raise RuntimeError("天地图地名搜索失败：" + str(st.get("cndesc") or st))
+
+        def pt(x):
+            parts = [v for v in re.split(r"[ ,]+", str(x.get("lonlat") or "").strip()) if v]
+            if len(parts) < 2:
+                return None
+            # 天地图坐标是 CGCS2000，和 GPS（WGS84）差别在厘米级，直接用
+            return {"name": x.get("name", ""), "addr": x.get("address") or x.get("adminName") or "",
+                    "lat": round(float(parts[1]), 6), "lon": round(float(parts[0]), 6)}
+        cands = list(d.get("pois") or [])
+        if isinstance(d.get("area"), dict):
+            cands.append(d["area"])
+        stats = d.get("statistics") or {}
+        if isinstance(stats, dict):
+            cands += stats.get("priorityCitys") or []
+        return [r for r in (pt(x) for x in cands if isinstance(x, dict)) if r]
 
     def _osm(self, q: str) -> list:
         with self._lock:  # Nominatim 要求每秒最多 1 次请求

@@ -99,7 +99,8 @@ docker exec birdtag python /app/app/birdtag.py --test "/volume/Photos/某张鸟�
 | `SCAN_INTERVAL` | `60` | 扫描间隔（分钟）；`0` 表示跑一次就退出 |
 | `WEB_PORT` | `8090` | 网页端口；`0` 表示不开网页 |
 | `WEB_PASSWORD` | 空 | 网页密码 |
-| `AMAP_KEY` | 空 | 设置地点时搜地名用的高德 Web 服务 Key（免费申请，国内地名最准）；不填就用 OpenStreetMap 搜 |
+| `AMAP_KEY` | 空 | 设置地点时搜地名用的高德 Web 服务 Key（免费申请，国内地名最准） |
+| `TIANDITU_KEY` | 空 | 天地图 Key（国家地理信息平台，免费申请，坐标无偏移）；两个 Key 都不填就用 OpenStreetMap，NAS 连不上时由浏览器直接查 |
 | `HF_ENDPOINT` | — | 模型下载地址，国内用 `https://hf-mirror.com` |
 
 ### 命令
