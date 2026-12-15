@@ -83,7 +83,12 @@
   <div class="modal-box picker-box">
     <button class="close" aria-label="关闭">×</button>
     <h2 id="pkTitle">设置拍摄地点</h2>
-    <p class="muted">在地图上点一下放置位置，可以拖动微调；也可以点下面记住的地点。</p>
+    <p class="muted">搜地名，或者在地图上点一下放置位置（可以拖动微调）；也可以点下面记住的地点。</p>
+    <form id="pkSearchForm" class="pk-search">
+      <input id="pkSearch" placeholder="搜索地点，中文或英文，例如：奥林匹克森林公园、Poyang Lake" autocomplete="off">
+      <button class="btn" type="submit">搜索</button>
+    </form>
+    <div id="pkResults" class="pk-results" hidden></div>
     <div id="pkSaved" class="chips"></div>
     <div id="pkMap"></div>
     <div class="pk-form">

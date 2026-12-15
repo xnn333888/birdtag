@@ -514,6 +514,8 @@
       `<button class="chip" data-pl="${i}">📍 ${esc(pl.name)}</button>`).join("");
     $("#pkName").value = "";
     $("#pkCoord").value = "";
+    $("#pkSearch").value = "";
+    $("#pkResults").hidden = true;
     $("#pkExif").checked = localStorage.getItem("birdtag-exif") === "1";
     $("#pkClear").hidden = !ps.some(p => p.src === "m");
     $("#picker").hidden = false;
@@ -533,6 +535,44 @@
       }
     }, 60);
   }
+
+  // 地名搜索：先找记住的地点，再问服务器（高德 / OpenStreetMap）
+  let geoRes = [];
+  $("#pkSearchForm").addEventListener("submit", async e => {
+    e.preventDefault();
+    const q = $("#pkSearch").value.trim();
+    const box = $("#pkResults");
+    if (!q) { box.hidden = true; return; }
+    const ql = q.toLowerCase();
+    const mine = (D.places || []).filter(pl => pl.name.toLowerCase().includes(ql))
+      .map(pl => ({ name: pl.name, addr: `记住的地点 · ${pl.n} 张照片`, lat: pl.lat, lon: pl.lon }));
+    box.hidden = false;
+    box.innerHTML = `<div class="note">搜索中…</div>`;
+    let note = "";
+    let found = [];
+    try {
+      const r = await fetch("api/geocode?q=" + encodeURIComponent(q));
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.status);
+      found = j.results;
+      note = j.source === "amap" ? "结果来自高德地图" : "结果来自 OpenStreetMap；国内地名搜不到的话，可以在设置里填高德 Key（AMAP_KEY）";
+    } catch (err) {
+      note = "在线搜索失败（" + err.message + "），可以直接在地图上点";
+    }
+    geoRes = mine.concat(found);
+    box.innerHTML = (geoRes.length ? geoRes.map((x, i) =>
+      `<button class="row" type="button" data-geo="${i}"><b>${esc(x.name)}</b><span>${esc(x.addr)}</span></button>`).join("")
+      : `<div class="note">没找到“${esc(q)}”，换个叫法试试（比如加上城市名）</div>`) + `<div class="note">${esc(note)}</div>`;
+  });
+  $("#pkResults").addEventListener("click", e => {
+    const b = e.target.closest("[data-geo]");
+    if (!b) return;
+    const x = geoRes[+b.dataset.geo];
+    $("#pkName").value = x.name.slice(0, 60);
+    pkSet(x.lat, x.lon);
+    pk.map.setView(toDisp(x.lat, x.lon), 14);
+    $("#pkResults").hidden = true;
+  });
 
   $("#pkSaved").addEventListener("click", e => {
     const c = e.target.closest("[data-pl]");

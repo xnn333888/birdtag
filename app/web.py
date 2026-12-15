@@ -10,6 +10,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import sqlite3
@@ -20,7 +21,8 @@ import time
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.request import Request, urlopen
 
 log = logging.getLogger("birdtag.web")
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -36,6 +38,7 @@ class Site:
         self.thumb_dir = cfg.data_dir / "thumbs"
         self.thumb_dir.mkdir(parents=True, exist_ok=True)
         self.password = os.environ.get("WEB_PASSWORD", "")
+        self.geocoder = Geocoder(os.environ.get("AMAP_KEY", "").strip())
         self._cache_key = None
         self._cache = b""
         self._lock = threading.Lock()
@@ -283,6 +286,109 @@ def write_gps(path: Path, lat: float, lon: float) -> bool:
         return False
 
 
+# ---------------------------------------------------------------- 地名搜索
+
+def _out_of_china(lat, lon):
+    return lon < 72.004 or lon > 137.8347 or lat < 0.8293 or lat > 55.8271
+
+
+def wgs2gcj(lat: float, lon: float) -> tuple[float, float]:
+    if _out_of_china(lat, lon):
+        return lat, lon
+    a, ee = 6378245.0, 0.00669342162296594323
+    x, y = lon - 105.0, lat - 35.0
+    dlat = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * math.sqrt(abs(x))
+    dlat += (20 * math.sin(6 * x * math.pi) + 20 * math.sin(2 * x * math.pi)) * 2 / 3
+    dlat += (20 * math.sin(y * math.pi) + 40 * math.sin(y / 3 * math.pi)) * 2 / 3
+    dlat += (160 * math.sin(y / 12 * math.pi) + 320 * math.sin(y * math.pi / 30)) * 2 / 3
+    dlon = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * math.sqrt(abs(x))
+    dlon += (20 * math.sin(6 * x * math.pi) + 20 * math.sin(2 * x * math.pi)) * 2 / 3
+    dlon += (20 * math.sin(x * math.pi) + 40 * math.sin(x / 3 * math.pi)) * 2 / 3
+    dlon += (150 * math.sin(x / 12 * math.pi) + 300 * math.sin(x / 30 * math.pi)) * 2 / 3
+    rad = lat / 180 * math.pi
+    m = 1 - ee * math.sin(rad) ** 2
+    sm = math.sqrt(m)
+    dlat = dlat * 180 / ((a * (1 - ee)) / (m * sm) * math.pi)
+    dlon = dlon * 180 / (a / sm * math.cos(rad) * math.pi)
+    return lat + dlat, lon + dlon
+
+
+def gcj2wgs(lat: float, lon: float) -> tuple[float, float]:
+    """高德坐标 -> GPS 坐标（迭代，误差 < 1 米）"""
+    if _out_of_china(lat, lon):
+        return lat, lon
+    wl, wo = lat, lon
+    for _ in range(4):
+        gl, go = wgs2gcj(wl, wo)
+        wl, wo = wl - (gl - lat), wo - (go - lon)
+    return wl, wo
+
+
+def _http_json(url: str, timeout: float = 8):
+    req = Request(url, headers={"User-Agent": "birdtag/1.0 (self-hosted bird photo tagger)",
+                                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+    with urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+class Geocoder:
+    """地名 -> 坐标（WGS84）。设置了 AMAP_KEY 用高德（国内地名最准），否则用 OpenStreetMap 的 Nominatim。"""
+
+    def __init__(self, amap_key: str = "", fetch=_http_json):
+        self.amap_key = amap_key
+        self.fetch = fetch
+        self._cache: dict[str, list] = {}
+        self._last = 0.0
+        self._lock = threading.Lock()
+
+    def search(self, q: str) -> dict:
+        q = (q or "").strip()[:80]
+        if not q:
+            return {"source": "", "results": []}
+        source = "amap" if self.amap_key else "osm"
+        key = f"{source}|{q}"
+        if key in self._cache:
+            return {"source": source, "results": self._cache[key]}
+        res = self._amap(q) if self.amap_key else self._osm(q)
+        if len(self._cache) > 500:
+            self._cache.clear()
+        self._cache[key] = res
+        return {"source": source, "results": res}
+
+    def _amap(self, q: str) -> list:
+        d = self.fetch("https://restapi.amap.com/v3/place/text?" + urlencode(
+            {"keywords": q, "key": self.amap_key, "offset": 10, "page": 1, "extensions": "base"}))
+        if str(d.get("status")) != "1":
+            raise RuntimeError("高德地名搜索失败：" + str(d.get("info") or d))
+        out = []
+        for p in d.get("pois") or []:
+            loc = p.get("location") or ""
+            if "," not in loc:
+                continue
+            lon, lat = (float(v) for v in loc.split(",")[:2])
+            lat, lon = gcj2wgs(lat, lon)
+            addr = "".join(x for x in (p.get("pname"), p.get("cityname"), p.get("adname")) if isinstance(x, str))
+            if isinstance(p.get("address"), str):
+                addr += " " + p["address"]
+            out.append({"name": p.get("name", ""), "addr": addr.strip(), "lat": round(lat, 6), "lon": round(lon, 6)})
+        return out
+
+    def _osm(self, q: str) -> list:
+        with self._lock:  # Nominatim 要求每秒最多 1 次请求
+            wait = 1.0 - (time.time() - self._last)
+            if wait > 0:
+                time.sleep(wait)
+            self._last = time.time()
+        d = self.fetch("https://nominatim.openstreetmap.org/search?" + urlencode(
+            {"q": q, "format": "jsonv2", "limit": 8, "accept-language": "zh-CN,zh,en"}))
+        out = []
+        for p in d or []:
+            full = p.get("display_name", "")
+            name = p.get("name") or full.split(",")[0]
+            out.append({"name": name, "addr": full, "lat": round(float(p["lat"]), 6), "lon": round(float(p["lon"]), 6)})
+        return out
+
+
 def make_handler(site: Site):
     class H(BaseHTTPRequestHandler):
         server_version = "birdtag"
@@ -361,6 +467,14 @@ def make_handler(site: Site):
                     return self.static("/".join(parts[1:]))
                 if parts == ["api", "names"]:
                     res = site.names.search(q.get("q", [""])[0])
+                    return self.send(200, json.dumps(res, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                if parts == ["api", "geocode"]:
+                    try:
+                        res = site.geocoder.search(q.get("q", [""])[0])
+                    except Exception as e:  # 网络不通、key 不对等
+                        log.warning("地名搜索失败：%s", e)
+                        return self.send(502, json.dumps({"error": str(e)[:200]}, ensure_ascii=False).encode(),
+                                         "application/json; charset=utf-8")
                     return self.send(200, json.dumps(res, ensure_ascii=False).encode(), "application/json; charset=utf-8")
                 if parts == ["api", "data"]:
                     if not site.db_path.exists():

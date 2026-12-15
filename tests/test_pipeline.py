@@ -370,6 +370,31 @@ def test_drop_nested_and_fossils():
         assert p.zh == "花脸鸭" and p.score > 0.9, p
 
 
+def test_geocoder():
+    import web
+    calls = []
+
+    def fake_amap(url):
+        calls.append(url)
+        return {"status": "1", "pois": [{"name": "奥林匹克森林公园", "pname": "北京市", "cityname": "北京市",
+                                         "adname": "朝阳区", "address": "科荟路33号",
+                                         "location": "116.397228,40.018318"}]}
+    g = web.Geocoder("KEY", fetch=fake_amap)
+    r = g.search("奥森")
+    assert r["source"] == "amap" and r["results"][0]["name"] == "奥林匹克森林公园"
+    lat, lon = r["results"][0]["lat"], r["results"][0]["lon"]
+    glat, glon = web.wgs2gcj(lat, lon)            # 高德坐标已转回 GPS 坐标
+    assert abs(glat - 40.018318) < 1e-5 and abs(glon - 116.397228) < 1e-5 and abs(lon - 116.397228) > 0.003
+    g.search("奥森")
+    assert len(calls) == 1                         # 有缓存
+
+    def fake_osm(url):
+        assert "nominatim" in url
+        return [{"name": "Poyang Lake", "display_name": "鄱阳湖, 江西省, 中国", "lat": "29.08", "lon": "116.28"}]
+    r = web.Geocoder("", fetch=fake_osm).search("Poyang Lake")
+    assert r["source"] == "osm" and r["results"][0]["lat"] == 29.08
+
+
 if __name__ == "__main__":
     import logging
     import urllib.parse  # noqa: F401

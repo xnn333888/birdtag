@@ -129,6 +129,13 @@ main { padding: 20px clamp(16px, 4vw, 40px) 60px; max-width: 1400px; margin: 0 a
 .chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .chip { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 4px 12px; cursor: pointer; font-size: 13px; }
 .chip:hover { border-color: var(--accent); color: var(--accent); }
+.pk-search { display: flex; gap: 8px; margin: 10px 0 6px; }
+.pk-search input { flex: 1; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; color: var(--ink); font-size: 14px; }
+.pk-results { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto; margin-bottom: 8px; }
+.pk-results .row { display: flex; flex-direction: column; text-align: left; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; cursor: pointer; color: var(--ink); }
+.pk-results .row:hover { border-color: var(--accent); }
+.pk-results .row span { color: var(--muted); font-size: 12px; }
+.pk-results .note { color: var(--muted); font-size: 12px; padding: 2px 4px; }
 .pk-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .pk-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .pk-form input:not([type=checkbox]) { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; color: var(--ink); }
