@@ -331,7 +331,25 @@ class YoloBirdDetector:
                 continue
             out.append(((x1, y1, x2, y2), float(b.conf[0])))
         out.sort(key=lambda t: t[1], reverse=True)
-        return out[: self.cfg.max_birds]
+        return drop_nested(out)[: self.cfg.max_birds]
+
+
+def drop_nested(dets, ratio: float = 0.85):
+    """同一只鸟常被框出“整只 + 头 + 尾巴”几个框：一个框大部分落在另一个框里，只留大的那个。"""
+    def area(b):
+        return max(0, b[2] - b[0]) * max(0, b[3] - b[1])
+    keep = []
+    for box, conf in sorted(dets, key=lambda d: -area(d[0])):
+        nested = False
+        for kb, _ in keep:
+            ix = max(0, min(box[2], kb[2]) - max(box[0], kb[0]))
+            iy = max(0, min(box[3], kb[3]) - max(box[1], kb[1]))
+            if area(box) and ix * iy / area(box) >= ratio:
+                nested = True
+                break
+        if not nested:
+            keep.append((box, conf))
+    return sorted(keep, key=lambda d: -d[1])
 
 
 class Memory:
@@ -409,13 +427,24 @@ class ScoringMixin:
     _mask = None
 
     def region_mask(self):
+        """哪些鸟种可选：名录里没有的（TreeOfLife 里的化石种、已灭绝的古鸟）排除；REGION=china 时国外鸟种降权。"""
         import numpy as np
-        if self.cfg.region != "china":
-            return None
         if self._mask is None:
+            known = {sp[0] for sp in self.names.species}
             china = self.names.china
-            self._mask = np.array([1.0 if self.names.canonical(sci, en) in china else self.cfg.region_penalty
-                                   for sci, en in self.labels], dtype="float32")
+            china_only = self.cfg.region == "china"
+            m = []
+            for sci, en in self.labels:
+                c = self.names.canonical(sci, en)
+                if known and c not in known:
+                    m.append(0.0)
+                elif china_only and c not in china:
+                    m.append(self.cfg.region_penalty)
+                else:
+                    m.append(1.0)
+            self._mask = np.array(m, dtype="float32")
+            if not self._mask.any():
+                self._mask[:] = 1.0
         return self._mask
 
     def predict(self, crops) -> list[Prediction]:
@@ -429,7 +458,7 @@ class ScoringMixin:
         mask = self.region_mask()
         if mask is not None:
             probs = probs * mask
-            probs = probs / probs.sum(axis=1, keepdims=True)
+            probs = probs / np.maximum(probs.sum(axis=1, keepdims=True), 1e-12)
         out = []
         for f, pr in zip(feats, probs):
             agg: dict[str, float] = {}
@@ -1096,7 +1125,7 @@ def learn_cycle(state: State, cfg: Config, names: "BirdNames", recog, stop: thre
     fill(missing(True), "")
     memory = Memory(cfg.learn_threshold).load(state, names, model)
     clf.memory = memory
-    sig = f"{memory.sig}|{cfg.region}|{cfg.region_penalty}|{cfg.learn_threshold}|{names.digest}"
+    sig = f"v2|{memory.sig}|{cfg.region}|{cfg.region_penalty}|{cfg.learn_threshold}|{names.digest}"
     out = {"examples": len(memory), "relabeled": 0, "backfilled": 0}
     if state.kv_get("learn_sig") != sig:
         if len(memory):

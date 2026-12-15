@@ -355,6 +355,21 @@ def test_region_prior():
         assert p.sci == "Pycnonotus sinensis" and p.score > 0.7, p
 
 
+def test_drop_nested_and_fossils():
+    # 整只鸟 + 头 + 尾巴：只留整只；旁边另一只鸟保留
+    dets = [((100, 100, 140, 130), 0.9), ((50, 50, 300, 300), 0.6), ((250, 260, 300, 300), 0.7),
+            ((400, 50, 500, 150), 0.5)]
+    assert [b for b, _ in bt.drop_nested(dets)] == [(50, 50, 300, 300), (400, 50, 500, 150)]
+    # 名录里没有的化石种（TreeOfLife 里有）不会被选中
+    with tempfile.TemporaryDirectory() as d:
+        cfg = make_cfg(Path(d), Path(d))
+        clf = FakeFeatureClassifier(cfg)
+        clf.labels = [["Thambetochen xanion", ""], ["Sibirionetta formosa", "Baikal Teal"]]
+        clf.text_probs = lambda f: __import__("numpy").array([[0.6, 0.25]], dtype="float32")
+        p = clf.predict([Image.new("RGB", (32, 32), (9, 9, 9))])[0]
+        assert p.zh == "花脸鸭" and p.score > 0.9, p
+
+
 if __name__ == "__main__":
     import logging
     import urllib.parse  # noqa: F401
