@@ -1,0 +1,39 @@
+services:
+  birdtag:
+    image: ghcr.io/xnn333888/birdtag:latest
+    # 想自己构建镜像：注释掉上面的 image，打开下面的 build（国内可换 PIP_MIRROR）
+    # build:
+    #   context: .
+    #   args:
+    #     PIP_MIRROR: https://mirrors.aliyun.com/pypi/simple/
+    container_name: birdtag
+    restart: unless-stopped
+    cpus: 2            # 识别时只占 2 个核心，NAS 上其他服务不卡
+    mem_limit: 6g
+    ports:
+      - "8090:8090"    # 网页：http://NAS的IP:8090
+    environment:
+      # ↓↓↓ 改成你的路径（容器内路径，见下面 volumes）
+      PHOTO_DIRS: /volume/Photos             # 照片目录，多个用分号隔开
+      OUTPUT_DIR: /volume/鸟类图鉴            # 按鸟种分好的文件夹放这里
+      # ↑↑↑
+      DATA_DIR: /data
+      HF_ENDPOINT: https://hf-mirror.com     # 国内下载模型用的镜像；海外可删掉这一行
+      BIOCLIP_MODEL: bioclip-2               # bioclip-2 更准；想更快、更省内存用 bioclip
+      LINK_MODE: hardlink                    # hardlink(不占空间) / symlink / copy / none
+      WRITE_METADATA: none                   # none / embed(写进照片) / sidecar(.xmp 旁车文件)
+      MIN_SCORE: "0.30"                      # 低于这个置信度放进 _待确认
+      DET_IMGSZ: "960"                       # 调大能找到更小的鸟，但更慢
+      THREADS: "2"
+      SCAN_INTERVAL: "60"                    # 每 60 分钟扫一次新照片
+      WEB_PORT: "8090"
+      WEB_PASSWORD: ""                       # 放到外网访问一定要设密码（用户名随意）
+      TZ: Asia/Shanghai
+    volumes:
+      # 照片目录和输出目录要在同一个挂载里，硬链接才能用。
+      # 左边改成你 NAS 上的真实路径，例如：
+      #   飞牛 fnOS：/vol1/1000          群晖：/volume1
+      #   Unraid：  /mnt/user           普通 Linux：/home/you 或 /srv
+      # 也可以左右写成一样（如 /vol1/1000:/vol1/1000），这样网页里显示的就是 NAS 上的真实路径。
+      - /path/to/your/storage:/volume
+      - ./cache:/data          # 模型、识别记录、缩略图

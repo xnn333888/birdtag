@@ -1,0 +1,5 @@
+ultralytics>=8.3,<9
+open_clip_torch>=3.0,<5
+huggingface_hub>=0.23
+pillow-heif>=0.16
+numpy<3

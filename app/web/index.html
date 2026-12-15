@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>我的鸟类图鉴</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐦</text></svg>">
+<link rel="stylesheet" href="static/vendor/leaflet.css">
+<link rel="stylesheet" href="static/vendor/MarkerCluster.css">
+<link rel="stylesheet" href="static/vendor/MarkerCluster.Default.css">
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>我的鸟类图鉴</h1>
+    <p class="sub" id="sub">加载中…</p>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button data-tab="guide" class="on">图鉴</button>
+    <button data-tab="map">地图</button>
+    <button data-tab="places">地点 <span id="noLocBadge" class="badge"></span></button>
+    <button data-tab="unsure">待确认 <span id="unsureBadge" class="badge"></span></button>
+  </nav>
+</header>
+
+<main>
+  <section id="stats" class="stats"></section>
+
+  <section id="tab-guide" class="tab on">
+    <div id="years" class="years"></div>
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="搜索鸟名 / 英文 / 学名 / 科">
+      <select id="sort">
+        <option value="photos">按照片数</option>
+        <option value="last">最近拍到</option>
+        <option value="first">最早拍到</option>
+        <option value="family">按科分组</option>
+        <option value="name">按名称</option>
+      </select>
+    </div>
+    <div id="grid"></div>
+  </section>
+
+  <section id="tab-map" class="tab">
+    <div class="toolbar">
+      <select id="mapSpecies"><option value="">全部鸟种</option></select>
+      <span id="mapInfo" class="muted"></span>
+    </div>
+    <div id="map"></div>
+  </section>
+
+  <section id="tab-places" class="tab">
+    <p class="muted">相机拍的照片一般没有 GPS。照片按“文件夹 + 拍摄日期”分组，同一天在同一个地方拍的可以一次设置好。设好的地点会记住，下次直接选。</p>
+    <div class="toolbar">
+      <select id="plFilter">
+        <option value="none">只看没有地点的</option>
+        <option value="all">全部</option>
+      </select>
+      <select id="plGroup">
+        <option value="day">按文件夹 + 日期分组</option>
+        <option value="dir">按文件夹分组</option>
+      </select>
+      <span id="plInfo" class="muted"></span>
+    </div>
+    <div id="plList"></div>
+  </section>
+
+  <section id="tab-unsure" class="tab">
+    <p class="muted">这些鸟识别把握不大（置信度低于 <span id="minScore"></span>），通常是太小、太糊或被遮挡。点开可以看候选鸟种。</p>
+    <div id="unsureGrid" class="photos"></div>
+  </section>
+</main>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-box">
+    <button class="close" aria-label="关闭">×</button>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<div id="picker" class="modal" hidden>
+  <div class="modal-box picker-box">
+    <button class="close" aria-label="关闭">×</button>
+    <h2 id="pkTitle">设置拍摄地点</h2>
+    <p class="muted">在地图上点一下放置位置，可以拖动微调；也可以点下面记住的地点。</p>
+    <div id="pkSaved" class="chips"></div>
+    <div id="pkMap"></div>
+    <div class="pk-form">
+      <label>地点名称 <input id="pkName" placeholder="例如：奥林匹克森林公园" maxlength="60"></label>
+      <label>坐标 <input id="pkCoord" placeholder="纬度, 经度（可粘贴，WGS84）"></label>
+      <label class="chk"><input type="checkbox" id="pkExif"> 同时把 GPS 写进照片文件（飞牛、群晖等相册的地图也能看到；会修改原照片）</label>
+    </div>
+    <div class="pk-actions">
+      <button class="btn ghost" id="pkClear">清除手动地点</button>
+      <span class="grow"></span>
+      <button class="btn" id="pkSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="chooser" class="modal" hidden>
+  <div class="modal-box chooser-box">
+    <button class="close" aria-label="关闭">×</button>
+    <div class="ch-head">
+      <img id="chImg" alt="">
+      <div>
+        <h2 id="chTitle">修改鸟种</h2>
+        <p id="chCur" class="muted"></p>
+      </div>
+    </div>
+    <div id="chAltWrap"><div class="ch-label">AI 的其他候选</div><div id="chAlt" class="chips"></div></div>
+    <div id="chRecentWrap"><div class="ch-label">最近用过</div><div id="chRecent" class="chips"></div></div>
+    <input id="chQ" type="search" placeholder="搜索：中文名 / 英文名 / 学名 / 科，例如 柳莺、Warbler" autocomplete="off">
+    <div id="chRes" class="ch-res"></div>
+    <div class="pk-actions">
+      <button class="btn ghost danger" id="chRemove">不是鸟 / 删掉这条</button>
+      <button class="btn ghost" id="chReset">恢复 AI 结果</button>
+      <span class="grow"></span>
+      <button class="btn" id="chConfirm">✓ AI 认得对</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<div id="lightbox" class="lightbox" hidden>
+  <button class="close" aria-label="关闭">×</button>
+  <img id="lbImg" alt="">
+  <div id="lbInfo" class="lb-info"></div>
+</div>
+
+<script src="static/vendor/leaflet.js"></script>
+<script src="static/vendor/leaflet.markercluster.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>

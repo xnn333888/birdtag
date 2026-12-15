@@ -1,0 +1,7 @@
+cache
+.git
+.github
+docs
+tests
+tools
+*.md
